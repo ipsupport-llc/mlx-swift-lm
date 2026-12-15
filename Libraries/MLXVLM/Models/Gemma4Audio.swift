@@ -2,8 +2,9 @@ import Foundation
 import MLX
 
 /// Log-mel features as transformers' `Gemma4AudioFeatureExtractor` computes
-/// them (16 kHz mono; 20 ms Hann frames every 10 ms; |rfft 512|; 128 HTK mel
-/// bins 0–8 kHz; log(mel + floor)). Computed on the CPU in float32.
+/// them. The defaults are the E2B and E4B settings: 16 kHz mono, 320-sample Hann
+/// frames every 160, |rfft 512|, 128 HTK mel bins over 0–8 kHz, log(mel + floor).
+/// Computed on the CPU in float32.
 public struct Gemma4AudioFeatureExtractor: Sendable {
     public let sampleRate: Int
     public let featureSize: Int
@@ -22,10 +23,14 @@ public struct Gemma4AudioFeatureExtractor: Sendable {
     /// Longest clip in samples (transformers' default `max_length`, 30 s).
     public let maxSamples: Int
 
+    /// - Parameters:
+    ///   - frameLength: Samples in a frame.
+    ///   - hopLength: Samples between frames.
+    ///   - fftLength: Transform size; the next power of two at or above the frame when `nil`.
     public init(
-        sampleRate: Int = 16_000, featureSize: Int = 128, frameLengthMs: Double = 20,
-        hopLengthMs: Double = 10, minFrequency: Double = 0, maxFrequency: Double = 8000,
-        melFloor: Float = 1e-3, fftOverdrive: Bool = false, padToMultipleOf: Int = 128,
+        sampleRate: Int = 16_000, featureSize: Int = 128, frameLength: Int = 320,
+        hopLength: Int = 160, fftLength: Int? = nil, minFrequency: Double = 0,
+        maxFrequency: Double = 8000, melFloor: Float = 1e-3, padToMultipleOf: Int = 128,
         inputScaleFactor: Float = 1, preemphasis: Float = 0, preemphasisHTKFlavor: Bool = true,
         perBinMean: [Float]? = nil, perBinStddev: [Float]? = nil, maxSamples: Int = 480_000
     ) {
@@ -37,11 +42,11 @@ public struct Gemma4AudioFeatureExtractor: Sendable {
         self.maxSamples = maxSamples
         self.sampleRate = sampleRate
         self.featureSize = featureSize
-        self.frameLength = Int((Double(sampleRate) * frameLengthMs / 1000).rounded())
-        self.hopLength = Int((Double(sampleRate) * hopLengthMs / 1000).rounded())
+        self.frameLength = frameLength
+        self.hopLength = hopLength
         var fft = 1
         while fft < frameLength { fft *= 2 }
-        self.fftLength = fftOverdrive ? fft * 2 : fft
+        self.fftLength = fftLength ?? fft
         self.minFrequency = minFrequency
         self.maxFrequency = maxFrequency
         self.melFloor = melFloor
@@ -156,11 +161,10 @@ public struct Gemma4AudioFeatureExtractor: Sendable {
         }
     }
 
-    /// Soft tokens the encoder makes from `frames` valid frames: two
-    /// stride-2 subsamplings.
+    /// Soft tokens the encoder makes from the frames `frameMask` keeps: two stride-2
+    /// subsamplings of those frames, each rounding up.
     public static func softTokenCount(frameMask: [Bool]) -> Int {
-        var m = frameMask
-        for _ in 0 ..< 2 { m = stride(from: 0, to: m.count, by: 2).map { m[$0] } }
-        return m.filter { $0 }.count
+        let frames = frameMask.filter { $0 }.count
+        return ((frames + 1) / 2 + 1) / 2
     }
 }

@@ -10,6 +10,7 @@ private enum Gemma4Error: LocalizedError {
     case multimodalTokenCountMismatch(kind: String, featureTokens: Int, promptTokens: Int)
     case imagePlaceholderMismatch(images: Int, placeholders: Int)
     case audioPlaceholderMismatch(clips: Int, placeholders: Int)
+    case audioNotSupported
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +23,8 @@ private enum Gemma4Error: LocalizedError {
         case .audioPlaceholderMismatch(let clips, let placeholders):
             return
                 "Gemma4 audio placeholder mismatch: the request has \(clips) audio clips but the prompt contains at least \(placeholders) audio placeholders."
+        case .audioNotSupported:
+            return "This Gemma4 checkpoint has no audio encoder: it cannot take audio input."
         }
     }
 }
@@ -1566,7 +1569,10 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
                 tokenId: videoTokenId, softTokensPerFrame: config.visionSoftTokensPerVideoFrame)
         }
 
-        if let audio, let audioTower, let embedAudio, let audioTokenId = config.audioTokenId {
+        if let audio {
+            guard let audioTower, let embedAudio, let audioTokenId = config.audioTokenId else {
+                throw Gemma4Error.audioNotSupported
+            }
             inputsEmbeds = try scatterAudioFeatures(
                 into: inputsEmbeds, inputIds: inputIds, audio: audio, tokenId: audioTokenId,
                 tower: audioTower, embedder: embedAudio)
@@ -1577,7 +1583,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
 
     /// Encode each clip of `audio` (`[clips, frames, mels]`, padded to the longest) through
     /// the audio tower and scatter the soft tokens onto the `tokenId` positions. The tower
-    /// takes unpadded frames, so each clip runs alone on the frames its mask keeps.
+    /// takes unpadded frames, so each clip runs alone on the frames its mask keeps; with
+    /// no mask every frame is real.
     private func scatterAudioFeatures(
         into inputsEmbeds: MLXArray,
         inputIds: MLXArray,
@@ -1589,13 +1596,19 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
         let clips =
             audio.features.ndim == 2
             ? audio.features.expandedDimensions(axis: 0) : audio.features
-        let frameCounts =
-            audio.mask.map {
-                $0.asType(.int32).sum(axis: -1).reshaped(-1).asArray(Int32.self).map(Int.init)
+        let kept = audio.mask.map {
+            $0.reshaped(clips.dim(0), -1).asType(.bool).asArray(Bool.self)
+        }
+        let perClip = (0 ..< clips.dim(0)).map { index in
+            var frames = clips[index]
+            if let kept {
+                let row = kept[(index * clips.dim(1)) ..< ((index + 1) * clips.dim(1))]
+                let indices = row.enumerated().compactMap { $0.element ? Int32($0.offset) : nil }
+                if indices.count < row.count {
+                    frames = frames.take(MLXArray(indices), axis: 0)
+                }
             }
-            ?? Array(repeating: clips.dim(1), count: clips.dim(0))
-        let perClip = frameCounts.enumerated().map { index, frames in
-            embedder(tower(clips[index, ..<frames, 0...]))
+            return embedder(tower(frames))
         }
         var features = perClip.count == 1 ? perClip[0] : concatenated(perClip, axis: 1)
         features = features.asType(inputsEmbeds.dtype)
@@ -2442,8 +2455,10 @@ public struct Gemma4Processor: UserInputProcessor {
             messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
 
-        let hearsAudio = !input.audios.isEmpty && config.audioFeatures != nil
-        if input.images.isEmpty, input.videos.isEmpty, !hearsAudio {
+        if !input.audios.isEmpty, config.audioFeatures == nil {
+            throw Gemma4Error.audioNotSupported
+        }
+        if input.images.isEmpty, input.videos.isEmpty, input.audios.isEmpty {
             // No mask: one unpadded sequence needs none, and a mask stops prompt-cache reuse.
             return LMInput(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0))
         }
@@ -2620,12 +2635,12 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
         let featureExtractorType: String?
         let samplingRate: Int?
         let featureSize: Int?
-        let frameLengthMs: Double?
-        let hopLengthMs: Double?
+        let frameLength: Int?
+        let hopLength: Int?
+        let fftLength: Int?
         let minFrequency: Double?
         let maxFrequency: Double?
         let melFloor: Double?
-        let fftOverdrive: Bool?
         let inputScaleFactor: Double?
         let preemphasis: Double?
         let preemphasisHTKFlavor: Bool?
@@ -2636,12 +2651,12 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
             case featureExtractorType = "feature_extractor_type"
             case samplingRate = "sampling_rate"
             case featureSize = "feature_size"
-            case frameLengthMs = "frame_length_ms"
-            case hopLengthMs = "hop_length_ms"
+            case frameLength = "frame_length"
+            case hopLength = "hop_length"
+            case fftLength = "fft_length"
             case minFrequency = "min_frequency"
             case maxFrequency = "max_frequency"
             case melFloor = "mel_floor"
-            case fftOverdrive = "fft_overdrive"
             case inputScaleFactor = "input_scale_factor"
             case preemphasis
             case preemphasisHTKFlavor = "preemphasis_htk_flavor"
@@ -2656,9 +2671,9 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
             else { return nil }
             return Gemma4AudioFeatureExtractor(
                 sampleRate: samplingRate ?? 16_000, featureSize: featureSize ?? 128,
-                frameLengthMs: frameLengthMs ?? 20, hopLengthMs: hopLengthMs ?? 10,
-                minFrequency: minFrequency ?? 0, maxFrequency: maxFrequency ?? 8000,
-                melFloor: Float(melFloor ?? 1e-3), fftOverdrive: fftOverdrive ?? false,
+                frameLength: frameLength ?? 320, hopLength: hopLength ?? 160,
+                fftLength: fftLength, minFrequency: minFrequency ?? 0,
+                maxFrequency: maxFrequency ?? 8000, melFloor: Float(melFloor ?? 1e-3),
                 inputScaleFactor: Float(inputScaleFactor ?? 1),
                 preemphasis: Float(preemphasis ?? 0),
                 preemphasisHTKFlavor: preemphasisHTKFlavor ?? true,

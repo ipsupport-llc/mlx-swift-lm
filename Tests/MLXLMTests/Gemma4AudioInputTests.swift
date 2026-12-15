@@ -24,8 +24,9 @@ struct Gemma4AudioInputTests {
             "feature_extractor_type": "Gemma4AudioFeatureExtractor",
             "sampling_rate": 16000,
             "feature_size": 128,
-            "frame_length_ms": 20.0,
-            "hop_length_ms": 10.0,
+            "frame_length": 400,
+            "hop_length": 200,
+            "fft_length": 1024,
             "input_scale_factor": 1.0,
             "mel_floor": 0.001
           }
@@ -42,8 +43,9 @@ struct Gemma4AudioInputTests {
         let extractor = try #require(config.audioFeatures)
         #expect(extractor.sampleRate == 16_000)
         #expect(extractor.featureSize == 128)
-        #expect(extractor.frameLength == 320)
-        #expect(extractor.hopLength == 160)
+        #expect(extractor.frameLength == 400)
+        #expect(extractor.hopLength == 200)
+        #expect(extractor.fftLength == 1024)
     }
 
     @Test("Encode and decode keep the audio keys and the feature extractor")
@@ -57,7 +59,9 @@ struct Gemma4AudioInputTests {
         #expect(again.eoaTokenId == config.eoaTokenId)
         let extractor = try #require(again.audioFeatures)
         #expect(extractor.sampleRate == 16_000)
-        #expect(extractor.hopLength == 160)
+        #expect(extractor.frameLength == 400)
+        #expect(extractor.hopLength == 200)
+        #expect(extractor.fftLength == 1024)
     }
 
     @Test("A config without feature_extractor has no audio features")
@@ -123,6 +127,36 @@ struct Gemma4AudioInputTests {
             audio: LMInput.ProcessedAudio(
                 features: features, mask: MLXArray(masks.flatMap { $0 }, [2, longest])))
         #expect(logits.shape == [1, 1, 200])
+    }
+
+    @Test("Frames the mask drops anywhere are left out")
+    func readsANonPrefixMask() throws {
+        let model = Gemma4(try Self.makeTinyConfig())
+        eval(model)
+        let frameMask = [false, true, true, true, true, true, true, true]
+        let softTokens = Gemma4AudioFeatureExtractor.softTokenCount(frameMask: frameMask)
+        #expect(softTokens == 2)
+        let logits = try Self.lastLogits(
+            model, softTokens: [softTokens],
+            audio: LMInput.ProcessedAudio(
+                features: MLXRandom.normal([1, 8, Self.melBins]),
+                mask: MLXArray(frameMask, [1, 8])))
+        #expect(logits.shape == [1, 1, 200])
+    }
+
+    @Test("A checkpoint without an audio encoder refuses audio")
+    func refusesAudioWithoutTower() throws {
+        let model = Gemma4(try Self.makeTinyConfig(audio: false))
+        eval(model)
+        let tokens = MLXArray([5, 6, 7].map { Int32($0) }).expandedDimensions(axis: 0)
+        let input = LMInput(
+            text: .init(tokens: tokens),
+            audio: LMInput.ProcessedAudio(features: MLXRandom.normal([1, 8, Self.melBins])))
+        #expect(throws: (any Error).self) {
+            _ = try model.prepare(
+                input, cache: try model.newCache(parameters: nil), state: nil,
+                prefill: .init(stepSize: 1024))
+        }
     }
 
     @Test("A prompt with the wrong number of audio tokens is refused")

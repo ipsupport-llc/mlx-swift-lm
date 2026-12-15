@@ -518,10 +518,13 @@ final class Gemma4VisionPatchEmbedder: Module {
         patches = patches.transposed(0, 2, 4, 3, 5, 1)
         patches = patches.reshaped(batch, patchesH * patchesW, channels * patchSize * patchSize)
         patches = 2 * (patches - 0.5)
-        // A quantized projection packs its weight as uint32: that cast zeroes the pixels.
-        let dtype =
-            (inputProjection as? QuantizedLinear)?.scales.dtype ?? inputProjection.weight.dtype
-        return inputProjection(patches.asType(dtype))
+        // A quantized projection packs its weight as integers: casting the pixels to that
+        // zeroes them. Affine scales carry the activation dtype; other modes pack theirs too.
+        guard let quantized = inputProjection as? QuantizedLinear else {
+            return inputProjection(patches.asType(inputProjection.weight.dtype))
+        }
+        let scales = quantized.scales.dtype
+        return inputProjection(scales.isFloatingPoint ? patches.asType(scales) : patches)
     }
 
     func callAsFunction(

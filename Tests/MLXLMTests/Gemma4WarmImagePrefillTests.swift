@@ -302,13 +302,15 @@ struct Gemma4WarmImagePrefillTests {
         MLXArray([0, 0, 1, 0, 0, 1, 1, 1].map { $0 + shift } as [Int32]).reshaped(1, 4, 2)
     }
 
-    /// Logits at the last `count` positions, which includes the image tokens of the suffix.
+    /// Logits at the last `count` positions the model returns. A media prompt keeps only
+    /// its last position, which attends to every image token of the suffix.
     private static func suffixLogits(_ result: PrepareResult, count: Int) throws -> MLXArray {
         guard case .logits(let output) = result else {
             throw Gemma4WarmPrefillTestError.expectedLogits
         }
         let length = output.logits.dim(1)
-        try #require(length >= count)
+        let count = min(count, length)
+        try #require(count > 0)
         let logits = output.logits[0..., (length - count)..., 0...]
         eval(logits)
         return logits

@@ -86,8 +86,10 @@ struct Gemma4VLMHiddenStatesTests {
             Issue.record("Expected .logits from Gemma4.prepare")
             return
         }
+        // A media prompt keeps only its last position's logits.
         let expected = try Self.headLogits(
-            hidden, parameters: Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
+            hidden[0..., (hidden.dim(1) - 1)..., 0...],
+            parameters: Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
             softcap: config.textConfiguration.finalLogitSoftcapping)
         eval(expected, output.logits)
         #expect(expected.shape == output.logits.shape)

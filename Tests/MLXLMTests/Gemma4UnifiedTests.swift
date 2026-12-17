@@ -298,6 +298,7 @@ struct Gemma4UnifiedTests {
             Issue.record("Expected Gemma4Unified.prepare to return logits")
             return
         }
-        #expect(output.logits.shape == [1, 6, 32])
+        // A media prompt keeps only its last position's logits.
+        #expect(output.logits.shape == [1, 1, 32])
     }
 }
